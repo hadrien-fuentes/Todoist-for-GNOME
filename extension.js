@@ -1008,7 +1008,6 @@ class TodoistIndicator extends PanelMenu.Button {
             } else {
                 this._taskRequest?.cancel();
                 this._projectFilter.close();
-                this._quickAddProjects.close();
                 this._clearTasks();
             }
         });
@@ -1060,15 +1059,7 @@ class TodoistIndicator extends PanelMenu.Button {
         this._connectOwned(addButton, 'clicked', () => this._quickAddTask(entry));
         box.add_child(addButton);
 
-        const content = new St.BoxLayout({
-            ...VERTICAL_BOX_LAYOUT,
-            style_class: 'todoist-quickadd-content',
-            x_expand: true,
-        });
-        content.add_child(box);
-        this._quickAddProjects = new ProjectPicker(INBOX_OPTION);
-        content.add_child(this._quickAddProjects);
-        item.add_child(content);
+        item.add_child(box);
         return item;
     }
 
@@ -1088,13 +1079,13 @@ class TodoistIndicator extends PanelMenu.Button {
                 if (this.menu.isOpen)
                     entry.grab_key_focus();
             }
-        }, {projectId: this._quickAddProjects.projectId});
+        }, {projectId: this._projectFilter.projectId});
     }
 
     // Shared by both ways of adding a task (the in-menu quick-add row and
-    // the global-shortcut dialog). `explicit` carries the destination and priority/date/time
-    // picked via the dialog's pill buttons, if any - it wins over whatever
-    // is typed inline in `content` (e.g. "!!2", "12.31.2026", "18:00").
+    // the global-shortcut dialog). `explicit` carries the selected project
+    // and any priority/date/time picked in the dialog. Explicit values take
+    // precedence over inline markers in `content` (e.g. "!!2", "12.31.2026", "18:00").
     // `callback(ok)` is called once we know whether the task was created.
     _createTask(content, callback, explicit = {}, attachment = null) {
         if (!this._session) {
@@ -1383,7 +1374,6 @@ class TodoistIndicator extends PanelMenu.Button {
         })).sort((a, b) => Number(b.inbox) - Number(a.inbox));
         this._destinationProjects = options.filter(project => !project.inbox);
         this._projectFilter.setOptions(options);
-        this._quickAddProjects.setOptions(this._destinationProjects);
         this._addTaskDialog?.setProjects(this._destinationProjects);
         this._filterTasks();
     }
