@@ -19,6 +19,8 @@
 
 **Todoist for GNOME** adds a Todoist dropdown to your top panel, so you can check and manage your tasks without opening a browser tab or the desktop app. Also, bind a shortcut, and add tasks even more faster with Todoist style popup window
 
+Click a task in the panel menu to copy its full title to the clipboard.
+
 <div align="center">
 
 | Panel dropdown | Add task popup |
@@ -74,7 +76,7 @@ website, you can install it manually.
 
 ### 3. (Optional) Pick your Todoist app
 
-In the same settings window, click **Choose...** next to **Todoist Application** and select the Todoist `.desktop` file (native, Flatpak or Snap) — this is what opens when you click on a task. If you skip this, tasks open in your browser instead.
+In the same settings window, click **Choose...** next to **Todoist Application** and select the Todoist `.desktop` file (native, Flatpak or Snap). The **Open Todoist** menu item launches this application.
 
 ### 4. (Optional) Set a keyboard shortcut
 

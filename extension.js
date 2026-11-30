@@ -20,12 +20,6 @@ const INBOX_OPTION = {id: null, name: 'Inbox'};
 const ALL_PROJECTS_OPTION = {id: null, name: 'All'};
 const PROJECT_SHORTCUTS = '1234567890';
 
-// Web fallback used to open a specific task (works even when the desktop
-// app has no todoist:// URI handler registered). The task's numeric/string
-// id alone is enough — Todoist's web app only reads the last path segment,
-// the human-readable slug before it is optional and purely cosmetic.
-const TODOIST_WEB_TASK_URL = id => `https://app.todoist.com/app/task/${id}`;
-
 // The menu is noticeably wider than the default so it looks nicer and the
 // text has to be truncated less often. The title wraps up to TITLE_MAX_LINES
 // lines, and if that's still not enough, we truncate and add "…" at the end.
@@ -1395,33 +1389,6 @@ class TodoistIndicator extends PanelMenu.Button {
         }
     }
 
-    // Opens a given task directly, jumping straight into it rather than
-    // just opening Todoist in general.
-    //
-    // We first try the "todoist://" deep link - if the desktop app is
-    // installed and registered as its handler, this opens the task right
-    // inside it. If nothing is registered for that scheme (common with some
-    // Flatpak/Snap installs, or if only the web app is used), we fall back
-    // to the task's regular web URL, which always works in the default
-    // browser.
-    _openTask(task) {
-        const deepLink = `todoist://item?id=${task.id}`;
-        const webUrl = TODOIST_WEB_TASK_URL(task.id);
-
-        try {
-            if (Gio.AppInfo.launch_default_for_uri(deepLink, null))
-                return;
-        } catch (e) {
-            // No handler for todoist:// links - fall through to the web URL.
-        }
-
-        try {
-            Gio.AppInfo.launch_default_for_uri(webUrl, null);
-        } catch (e) {
-            Main.notify('Todoist for GNOME', `Failed to open the task: ${e.message}`);
-        }
-    }
-
     _addPlaceholder(text) {
         this._clearTasks();
         this._taskSection.addMenuItem(new PopupMenu.PopupMenuItem(text, {reactive: false}));
@@ -1498,7 +1465,9 @@ class TodoistIndicator extends PanelMenu.Button {
         item.remove_style_class_name('popup-inactive-menu-item');
         item.add_style_class_name(priorityStyleClass(task.priority));
         item.add_style_class_name('todoist-task-row');
-        item.connect('activate', () => this._openTask(task));
+        item.connect('activate', () => {
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, task.content);
+        });
 
         const row = new St.BoxLayout({x_expand: true});
 
@@ -1535,15 +1504,16 @@ class TodoistIndicator extends PanelMenu.Button {
         }
 
         const actions = new St.BoxLayout({y_align: Clutter.ActorAlign.START});
-        const openButton = new St.Button({
-            style_class: 'todoist-open-task',
+        const copyButton = new St.Button({
+            style_class: 'todoist-copy-task',
+            accessible_name: `Copy task title “${task.content}”`,
             can_focus: true,
             x_expand: true,
             child: textBox,
             label_actor: titleLabel,
         });
-        openButton.connect('clicked', () => item.activate(Clutter.get_current_event()));
-        row.add_child(openButton);
+        copyButton.connect('clicked', () => item.activate(Clutter.get_current_event()));
+        row.add_child(copyButton);
         row.add_child(actions);
         item.add_child(row);
 
@@ -1573,7 +1543,7 @@ class TodoistIndicator extends PanelMenu.Button {
             completeButton.reactive = false;
             item.add_style_class_name('todoist-task-completing');
         }
-        for (const button of [openButton, ...actions.get_children()])
+        for (const button of [copyButton, ...actions.get_children()])
             button.connect('key-focus-in', () => this._taskSection.showRow(item));
         return {task, item, completeButton};
     }

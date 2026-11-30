@@ -70,7 +70,7 @@
 /* Hover cue so it's clear a task row can be clicked: a subtle left accent
    bar, on top of whatever priority background color the row already has. */
 .todoist-task-row:hover,
-.todoist-open-task:focus {
+.todoist-copy-task:focus {
     box-shadow: inset 3px 0 0 0 rgba(255, 255, 255, 0.55);
 }
 
