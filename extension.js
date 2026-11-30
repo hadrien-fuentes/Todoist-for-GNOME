@@ -15,6 +15,10 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 
 const API_URL = 'https://api.todoist.com/api/v1/tasks';
+const PROJECTS_URL = 'https://api.todoist.com/api/v1/projects';
+const INBOX_OPTION = {id: null, name: 'Inbox'};
+const ALL_PROJECTS_OPTION = {id: null, name: 'All'};
+const PROJECT_SHORTCUTS = '1234567890';
 
 // Web fallback used to open a specific task (works even when the desktop
 // app has no todoist:// URI handler registered). The task's numeric/string
@@ -45,6 +49,209 @@ const META_OPACITY = 150;
 const VERTICAL_BOX_LAYOUT = St.BoxLayout.find_property('orientation')
     ? {orientation: Clutter.Orientation.VERTICAL}
     : {vertical: true};
+
+function createScrollView(child, styleClass) {
+    const view = new St.ScrollView({
+        style_class: styleClass,
+        hscrollbar_policy: St.PolicyType.NEVER,
+        vscrollbar_policy: St.PolicyType.AUTOMATIC,
+        clip_to_allocation: true,
+        reactive: true,
+    });
+    // In GNOME 45, St.ScrollView still uses the container interface.
+    if (view instanceof St.Bin)
+        view.add_actor(child);
+    else
+        view.set_child(child);
+    return view;
+}
+
+function scrollToItem(view, item) {
+    const adjustment = view.get_vadjustment?.() ?? view.vscroll.adjustment;
+    adjustment.clamp_page(item.y, item.y + Math.min(item.height, adjustment.page_size));
+}
+
+const ProjectPicker = GObject.registerClass(
+class ProjectPicker extends St.BoxLayout {
+    _init(defaultOption, {shortcuts = false, onSelect = null} = {}) {
+        super._init({...VERTICAL_BOX_LAYOUT, style_class: 'todoist-project-picker', x_expand: true});
+        this._defaultOption = defaultOption;
+        this._shortcuts = shortcuts;
+        this._onSelect = onSelect;
+        this._choices = [];
+        this.projectId = null;
+
+        this._row = new St.BoxLayout({style_class: 'todoist-project-row', x_expand: true});
+        this.add_child(this._row);
+        this._more = new St.Button({
+            style_class: 'todoist-project-button',
+            label: '…',
+            accessible_name: 'More projects',
+            can_focus: true,
+            visible: false,
+        });
+        this._more.connect('clicked', () => {
+            this._overflow.visible = !this._overflow.visible;
+            this._more.checked = this._overflow.visible;
+            if (this._overflow.visible)
+                this._choices.find(choice => choice.overflowButton.visible)?.overflowButton.grab_key_focus();
+        });
+        this._row.add_child(this._more);
+
+        this._overflowList = new St.BoxLayout(VERTICAL_BOX_LAYOUT);
+        this._overflow = createScrollView(this._overflowList, 'todoist-project-overflow');
+        this._overflow.hide();
+        this.add_child(this._overflow);
+
+        this._layoutSource = 0;
+        this._row.connect('notify::width', () => this._queueFit());
+        this.connect('notify::mapped', () => this._queueFit());
+        this.connect('style-changed', () => this._queueFit());
+        this.connect('key-press-event', (_actor, event) => this.handleKey(event));
+        this.connect('destroy', () => {
+            if (this._layoutSource)
+                GLib.Source.remove(this._layoutSource);
+        });
+
+        this.setOptions([]);
+    }
+
+    vfunc_get_preferred_width(_forHeight) {
+        // The surrounding menu or dialog sets the width available to the buttons.
+        return [0, 0];
+    }
+
+    setOptions(projects) {
+        const options = [this._defaultOption, ...projects];
+        if (options.length === this._choices.length && options.every((option, index) =>
+            option.id === this._choices[index].id && option.name === this._choices[index].name))
+            return;
+
+        this.close();
+        for (const {button, overflowButton} of this._choices) {
+            button.destroy();
+            overflowButton.destroy();
+        }
+        if (!options.some(option => option.id === this.projectId))
+            this.projectId = null;
+
+        this._choices = options.map(({id, name}, index) => {
+            const shortcut = this._shortcuts ? PROJECT_SHORTCUTS[index] : null;
+            const button = this._makeButton(id, name, shortcut, 'todoist-project-chip');
+            const overflowButton = this._makeButton(id, name, shortcut, 'todoist-project-overflow-button');
+            button.visible = index === 0;
+            this._row.insert_child_below(button, this._more);
+            this._overflowList.add_child(overflowButton);
+            overflowButton.connect('key-focus-in', () => scrollToItem(this._overflow, overflowButton));
+            return {id, name, button, overflowButton};
+        });
+        this._updateSelection();
+        this._queueFit();
+    }
+
+    _makeButton(id, name, shortcut, styleClass) {
+        const button = new St.Button({
+            style_class: `todoist-project-button ${styleClass}`,
+            label: shortcut ? `⇧${shortcut}  ${name}` : name,
+            accessible_name: shortcut ? `${name} (Shift+${shortcut})` : name,
+            can_focus: true,
+        });
+        button.connect('clicked', () => this._select(id));
+        return button;
+    }
+
+    _queueFit() {
+        if (this._layoutSource || !this.mapped)
+            return;
+        this._layoutSource = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._layoutSource = 0;
+            if (this.mapped)
+                this._fitButtons();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _fitButtons() {
+        if (!this._row.has_allocation())
+            return;
+
+        const spacing = this._row.get_theme_node().get_length('spacing');
+        const widths = this._choices.map(({button}) => button.get_preferred_width(-1)[1] + spacing);
+        const available = this._row.width + spacing;
+        const fits = widths.reduce((total, width) => total + width, 0) <= available;
+        const selected = this._choices.findIndex(choice => choice.id === this.projectId);
+        const visible = new Set([0, selected]);
+        let remaining = available - this._more.get_preferred_width(-1)[1] - spacing;
+        for (const index of visible)
+            remaining -= widths[index];
+
+        for (const [index, choice] of this._choices.entries()) {
+            if (!visible.has(index) && widths[index] <= remaining) {
+                visible.add(index);
+                remaining -= widths[index];
+            }
+            choice.button.visible = fits || visible.has(index);
+            choice.overflowButton.visible = !choice.button.visible;
+        }
+        if (fits)
+            this.close();
+        this._more.visible = !fits;
+    }
+
+    _select(id) {
+        const focus = this.get_stage()?.get_key_focus();
+        const fromOverflow = focus && this._overflow.contains(focus);
+        this.close();
+        if (this.projectId !== id) {
+            this.projectId = id;
+            this._updateSelection();
+            this._fitButtons();
+            this._onSelect?.();
+        }
+        if (fromOverflow)
+            this._choices.find(choice => choice.id === id)?.button.grab_key_focus();
+    }
+
+    _updateSelection() {
+        for (const {id, button, overflowButton} of this._choices) {
+            button.checked = id === this.projectId;
+            overflowButton.checked = button.checked;
+        }
+    }
+
+    handleKey(event) {
+        const symbol = event.get_key_symbol();
+        if (symbol === Clutter.KEY_Escape && this._overflow.visible) {
+            this.close();
+            this._more.grab_key_focus();
+            return Clutter.EVENT_STOP;
+        }
+
+        if (!this._shortcuts)
+            return Clutter.EVENT_PROPAGATE;
+        const modifiers = event.get_state();
+        const {SHIFT_MASK, CONTROL_MASK, MOD1_MASK, SUPER_MASK, META_MASK} = Clutter.ModifierType;
+        if (!(modifiers & SHIFT_MASK) || (modifiers & (CONTROL_MASK | MOD1_MASK | SUPER_MASK | META_MASK)))
+            return Clutter.EVENT_PROPAGATE;
+
+        // XKB keycodes 10–19 are the top number row, even when Shift produces punctuation.
+        const keycode = event.get_key_code();
+        let index = keycode - 10;
+        if (symbol >= Clutter.KEY_KP_0 && symbol <= Clutter.KEY_KP_9)
+            index = PROJECT_SHORTCUTS.indexOf(String(symbol - Clutter.KEY_KP_0));
+        const choice = index >= 0 && index < PROJECT_SHORTCUTS.length ? this._choices[index] : null;
+        if (!choice)
+            return Clutter.EVENT_PROPAGATE;
+
+        this._select(choice.id);
+        return Clutter.EVENT_STOP;
+    }
+
+    close() {
+        this._overflow.hide();
+        this._more.checked = false;
+    }
+});
 
 const pad2 = n => String(n).padStart(2, '0');
 
@@ -334,12 +541,12 @@ class DatePickerPopup {
 // "Log Out" confirmation), not a separate OS window.
 //
 // `onSubmit(content, explicit, done)` is called on submit, where `explicit`
-// carries whatever priority/date/time was picked with the pill buttons
+// carries whatever project/priority/date/time was picked with the pill buttons
 // below the entry (each field is null if not picked - in that case
 // whatever's typed inline in the content, e.g. "!!2", still applies).
 const AddTaskDialog = GObject.registerClass(
 class AddTaskDialog extends ModalDialog.ModalDialog {
-    _init(onSubmit, extensionPath) {
+    _init(onSubmit, extensionPath, projects) {
         super._init({styleClass: 'todoist-add-task-dialog', destroyOnClose: true});
         this._signalConnections = [];
 
@@ -411,6 +618,15 @@ class AddTaskDialog extends ModalDialog.ModalDialog {
         // (a plain vertical layout) grows taller right along with it.
         content.add_child(this._entry);
 
+        this._projectPicker = new ProjectPicker(INBOX_OPTION, {shortcuts: true});
+        this.setProjects(projects);
+        content.add_child(this._projectPicker);
+        this._connectOwned(this, 'captured-event', (_actor, event) => {
+            if (event.type() === Clutter.EventType.KEY_PRESS)
+                return this._projectPicker.handleKey(event);
+            return Clutter.EVENT_PROPAGATE;
+        });
+
         // --- Options row: priority / date / time pickers, plus the submit
         // button on the right. ---
         const optionsRow = new St.BoxLayout({
@@ -472,6 +688,10 @@ class AddTaskDialog extends ModalDialog.ModalDialog {
         this.contentLayout.add_child(content);
 
         this.setInitialKeyFocus(this._entry);
+    }
+
+    setProjects(projects) {
+        this._projectPicker.setOptions(projects);
     }
 
     _connectOwned(object, signal, callback) {
@@ -582,11 +802,15 @@ class AddTaskDialog extends ModalDialog.ModalDialog {
     }
 
     _finishAttachmentChooser(parameters) {
+        if (!this._entry)
+            return;
         this._handleAttachmentChooserResponse(parameters);
         this._restoreAfterAttachmentChooser();
     }
 
     _restoreAfterAttachmentChooser() {
+        if (!this._entry)
+            return;
         this.show();
         this.pushModal();
     }
@@ -679,6 +903,7 @@ class AddTaskDialog extends ModalDialog.ModalDialog {
         this._addButton.reactive = false;
 
         const explicit = {
+            projectId: this._projectPicker.projectId,
             priority: this._priorityLevel > 0 ? (5 - this._priorityLevel) : null,
             dueDate: null,
             dueDatetime: null,
@@ -695,6 +920,8 @@ class AddTaskDialog extends ModalDialog.ModalDialog {
         }
 
         this._onSubmit(text, explicit, ok => {
+            if (!this._entry)
+                return;
             if (ok) {
                 this.close();
             } else {
@@ -706,6 +933,19 @@ class AddTaskDialog extends ModalDialog.ModalDialog {
     }
 });
 
+class ScrollableTaskSection extends PopupMenu.PopupMenuSection {
+    constructor() {
+        super();
+
+        this.actor = createScrollView(this.box, 'todoist-task-list');
+        this.actor._delegate = this;
+    }
+
+    showRow(item) {
+        scrollToItem(this.actor, item);
+    }
+}
+
 const TodoistIndicator = GObject.registerClass(
 class TodoistIndicator extends PanelMenu.Button {
     _init(extension, settings) {
@@ -714,8 +954,14 @@ class TodoistIndicator extends PanelMenu.Button {
         this._extension = extension;
         this._settings = settings;
         this._pendingSources = new Set();
-        this._pendingHighlightId = null;
         this._signalConnections = [];
+        this._destinationProjects = [];
+        this._projectRequest = null;
+        this._taskRequest = null;
+        this._taskRows = new Map();
+        this._completingTasks = new Set();
+        this._emptyTaskItem = null;
+        this._addTaskDialog = null;
 
         const icon = new St.Icon({
             gicon: Gio.icon_new_for_string(
@@ -729,10 +975,13 @@ class TodoistIndicator extends PanelMenu.Button {
 
         this.menu.box.add_style_class_name('todoist-menu-box');
 
-        // Small header with the Todoist logo, top-left of the menu.
-        this.menu.addMenuItem(this._buildHeader());
+        const header = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        header.add_style_class_name('todoist-header');
+        this._projectFilter = new ProjectPicker(ALL_PROJECTS_OPTION, {onSelect: () => this._filterTasks()});
+        header.add_child(this._projectFilter);
+        this.menu.addMenuItem(header);
 
-        this._taskSection = new PopupMenu.PopupMenuSection();
+        this._taskSection = new ScrollableTaskSection();
         this.menu.addMenuItem(this._taskSection);
 
         // Quick-add row: a text field plus a button, sitting right before
@@ -752,11 +1001,26 @@ class TodoistIndicator extends PanelMenu.Button {
         // Tasks are fetched every time the menu is opened, not just once on
         // enable(). On close we clear the items right away so stale data
         // doesn't flash on the next open.
-        this._connectOwned(this.menu, 'open-state-changed', (menu, isOpen) => {
-            if (isOpen)
+        this._connectOwned(this.menu, 'open-state-changed', (_menu, isOpen) => {
+            if (isOpen) {
+                this._loadProjects();
                 this._loadTasks();
-            else
-                this._taskSection.removeAll();
+            } else {
+                this._taskRequest?.cancel();
+                this._projectFilter.close();
+                this._quickAddProjects.close();
+                this._clearTasks();
+            }
+        });
+        this._connectOwned(settings, 'changed::api-token', () => {
+            this._projectRequest?.cancel();
+            this._projectRequest = null;
+            this._completingTasks.clear();
+            this._setProjects([]);
+            if (this.menu.isOpen || this._addTaskDialog)
+                this._loadProjects();
+            if (this.menu.isOpen)
+                this._loadTasks();
         });
 
         this._addPlaceholder('Click to load tasks');
@@ -766,31 +1030,6 @@ class TodoistIndicator extends PanelMenu.Button {
         const id = object.connect(signal, callback);
         this._signalConnections.push([object, id]);
         return id;
-    }
-
-    _buildHeader() {
-        const header = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        header.add_style_class_name('todoist-header');
-
-        const box = new St.BoxLayout();
-
-        const logo = new St.Icon({
-            gicon: Gio.icon_new_for_string(
-                GLib.build_filenamev([this._extension.path, 'images', 'logo.svg'])),
-            icon_size: 32,
-            style_class: 'logo-icon',
-        });
-        box.add_child(logo);
-
-        const label = new St.Label({
-            text: 'Todoist for GNOME',
-            style_class: 'todoist-header-label',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        box.add_child(label);
-
-        header.add_child(box);
-        return header;
     }
 
     _buildQuickAddRow() {
@@ -821,7 +1060,15 @@ class TodoistIndicator extends PanelMenu.Button {
         this._connectOwned(addButton, 'clicked', () => this._quickAddTask(entry));
         box.add_child(addButton);
 
-        item.add_child(box);
+        const content = new St.BoxLayout({
+            ...VERTICAL_BOX_LAYOUT,
+            style_class: 'todoist-quickadd-content',
+            x_expand: true,
+        });
+        content.add_child(box);
+        this._quickAddProjects = new ProjectPicker(INBOX_OPTION);
+        content.add_child(this._quickAddProjects);
+        item.add_child(content);
         return item;
     }
 
@@ -838,13 +1085,14 @@ class TodoistIndicator extends PanelMenu.Button {
             entry.reactive = true;
             if (ok) {
                 entry.set_text('');
-                entry.grab_key_focus();
+                if (this.menu.isOpen)
+                    entry.grab_key_focus();
             }
-        });
+        }, {projectId: this._quickAddProjects.projectId});
     }
 
     // Shared by both ways of adding a task (the in-menu quick-add row and
-    // the global-shortcut dialog). `explicit` carries priority/date/time
+    // the global-shortcut dialog). `explicit` carries the destination and priority/date/time
     // picked via the dialog's pill buttons, if any - it wins over whatever
     // is typed inline in `content` (e.g. "!!2", "12.31.2026", "18:00").
     // `callback(ok)` is called once we know whether the task was created.
@@ -869,6 +1117,8 @@ class TodoistIndicator extends PanelMenu.Button {
         }
 
         const payload = {content: parsed.content};
+        if (explicit.projectId !== null && explicit.projectId !== undefined)
+            payload.project_id = explicit.projectId;
 
         const priority = explicit.priority ?? parsed.priority;
         if (priority)
@@ -893,6 +1143,8 @@ class TodoistIndicator extends PanelMenu.Button {
             GLib.PRIORITY_DEFAULT,
             null,
             (session, result) => {
+                if (!this._session)
+                    return;
                 let bytes;
                 try {
                     bytes = session.send_and_read_finish(result);
@@ -1049,18 +1301,91 @@ class TodoistIndicator extends PanelMenu.Button {
     }
 
     showAddTaskDialog() {
+        if (this._addTaskDialog)
+            return;
+
         // Wrapped in try/catch so that if building the dialog ever throws,
         // the failure surfaces as a notification instead of just doing
         // nothing (that's how we caught the two St.ScrollView issues above).
         try {
             const dialog = new AddTaskDialog(
                 (content, explicit, done, attachment) => this._createTask(content, done, explicit, attachment),
-                this._extension.path);
-            dialog.open();
+                this._extension.path, this._destinationProjects);
+            this._addTaskDialog = dialog;
+            dialog.connect('destroy', () => this._addTaskDialog = null);
+            if (dialog.open())
+                this._loadProjects();
+            else
+                dialog.destroy();
         } catch (e) {
             console.error(`Todoist for GNOME: failed to open the Add Task dialog: ${e.message}`);
             Main.notify('Todoist for GNOME', `Failed to open the Add Task dialog: ${e.message}`);
         }
+    }
+
+    async _fetchCollection(url, token, cancellable) {
+        const items = [];
+        let cursor = null;
+        do {
+            const pageUrl = cursor ? `${url}?cursor=${encodeURIComponent(cursor)}` : url;
+            const message = Soup.Message.new('GET', pageUrl);
+            message.request_headers.append('Authorization', `Bearer ${token}`);
+            const bytes = await new Promise((resolve, reject) => {
+                this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, cancellable, (session, result) => {
+                    try {
+                        resolve(session.send_and_read_finish(result));
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+            });
+            if (cancellable.is_cancelled())
+                return [];
+
+            const status = message.get_status();
+            if (status === Soup.Status.UNAUTHORIZED || status === Soup.Status.FORBIDDEN)
+                throw new Error('Invalid token. Check the extension settings.');
+            if (status !== Soup.Status.OK)
+                throw new Error(`HTTP ${status}`);
+
+            const data = JSON.parse(new TextDecoder('utf-8').decode(bytes.get_data()));
+            items.push(...(data.results ?? data));
+            cursor = data.next_cursor;
+        } while (cursor);
+        return items;
+    }
+
+    async _loadProjects() {
+        const token = this._settings.get_string('api-token');
+        if (!token || this._projectRequest)
+            return;
+
+        const request = new Gio.Cancellable();
+        this._projectRequest = request;
+        try {
+            const projects = await this._fetchCollection(PROJECTS_URL, token, request);
+            if (!request.is_cancelled())
+                this._setProjects(projects);
+        } catch (e) {
+            if (!request.is_cancelled() && (this.menu.isOpen || this._addTaskDialog))
+                Main.notify('Todoist for GNOME', `Could not load projects: ${e.message}`);
+        } finally {
+            if (this._projectRequest === request)
+                this._projectRequest = null;
+        }
+    }
+
+    _setProjects(projects) {
+        const options = projects.map(project => ({
+            id: String(project.id),
+            name: project.name,
+            inbox: project.inbox_project === true,
+        })).sort((a, b) => Number(b.inbox) - Number(a.inbox));
+        this._destinationProjects = options.filter(project => !project.inbox);
+        this._projectFilter.setOptions(options);
+        this._quickAddProjects.setOptions(this._destinationProjects);
+        this._addTaskDialog?.setProjects(this._destinationProjects);
+        this._filterTasks();
     }
 
     _openApp() {
@@ -1108,96 +1433,79 @@ class TodoistIndicator extends PanelMenu.Button {
     }
 
     _addPlaceholder(text) {
-        this._taskSection.removeAll();
+        this._clearTasks();
         this._taskSection.addMenuItem(new PopupMenu.PopupMenuItem(text, {reactive: false}));
+    }
+
+    _clearTasks() {
+        this._emptyTaskItem = null;
+        this._taskRows.clear();
+        this._taskSection.removeAll();
     }
 
     // `highlightTaskId`, when set, plays the "just added" animation on that
     // task once the freshly-fetched list is rendered (see _renderTasks).
-    _loadTasks(highlightTaskId = null) {
+    async _loadTasks(highlightTaskId = null) {
+        this._taskRequest?.cancel();
+        this._taskRequest = null;
         const token = this._settings.get_string('api-token');
         if (!token) {
             this._showError('No token set. Open the extension settings.');
             return;
         }
 
-        this._pendingHighlightId = highlightTaskId;
         this._addPlaceholder('Loading...');
 
-        const message = Soup.Message.new('GET', API_URL);
-        message.request_headers.append('Authorization', `Bearer ${token}`);
-
-        this._session.send_and_read_async(
-            message,
-            GLib.PRIORITY_DEFAULT,
-            null,
-            (session, result) => {
-                let bytes;
-                try {
-                    bytes = session.send_and_read_finish(result);
-                } catch (e) {
-                    this._showError(e.message);
-                    return;
-                }
-
-                const status = message.get_status();
-                if (status === Soup.Status.UNAUTHORIZED || status === Soup.Status.FORBIDDEN) {
-                    this._showError('Invalid token. Check the extension settings.');
-                    return;
-                }
-                if (status !== Soup.Status.OK) {
-                    this._showError(`HTTP ${status}`);
-                    return;
-                }
-
-                try {
-                    const text = new TextDecoder('utf-8').decode(bytes.get_data());
-                    const data = JSON.parse(text);
-                    // API v1 returns {results: [...], next_cursor: ...}
-                    this._renderTasks(data.results ?? data);
-                } catch (e) {
-                    this._showError(`Failed to parse response: ${e.message}`);
-                }
-            }
-        );
+        const request = new Gio.Cancellable();
+        this._taskRequest = request;
+        try {
+            const tasks = await this._fetchCollection(API_URL, token, request);
+            if (!request.is_cancelled())
+                this._renderTasks(tasks, highlightTaskId);
+        } catch (e) {
+            if (!request.is_cancelled())
+                this._showError(e.message);
+        } finally {
+            if (this._taskRequest === request)
+                this._taskRequest = null;
+        }
     }
 
-    _renderTasks(tasks) {
-        this._taskSection.removeAll();
-
-        const highlightId = this._pendingHighlightId;
-        this._pendingHighlightId = null;
-
-        if (!tasks || tasks.length === 0) {
-            this._taskSection.addMenuItem(new PopupMenu.PopupMenuItem('No active tasks', {reactive: false}));
-            return;
-        }
+    _renderTasks(tasks, highlightId) {
+        this._clearTasks();
 
         const sorted = [...tasks].sort(compareTasks);
-        let highlightItem = null;
-
-        for (const task of sorted.slice(0, 15)) {
-            const item = this._buildTaskItem(task);
-            this._taskSection.addMenuItem(item);
-            if (highlightId && task.id === highlightId)
-                highlightItem = item;
+        for (const task of sorted) {
+            const row = this._buildTaskItem(task);
+            this._taskRows.set(task.id, row);
+            this._taskSection.addMenuItem(row.item);
         }
+        this._emptyTaskItem = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this._taskSection.addMenuItem(this._emptyTaskItem);
+        this._filterTasks();
 
-        if (sorted.length > 15) {
-            this._taskSection.addMenuItem(new PopupMenu.PopupMenuItem(
-                `...and ${sorted.length - 15} more`, {reactive: false}));
-        }
-
-        if (highlightItem)
+        const highlightItem = this._taskRows.get(highlightId)?.item;
+        if (highlightItem?.visible)
             this._animateTaskAdded(highlightItem);
     }
 
+    _filterTasks() {
+        if (!this._emptyTaskItem)
+            return;
+
+        const projectId = this._projectFilter.projectId;
+        let hasTasks = false;
+        for (const {task, item} of this._taskRows.values()) {
+            item.visible = projectId === null || String(task.project_id) === projectId;
+            hasTasks ||= item.visible;
+        }
+        this._emptyTaskItem.label.text = projectId === null ? 'No active tasks' : 'No active tasks in this project';
+        this._emptyTaskItem.visible = !hasTasks;
+    }
+
     _buildTaskItem(task) {
-        // The row itself is reactive/clickable: clicking anywhere on it
-        // (other than the complete button) opens the task in Todoist. The
-        // "todoist-task-row" class gets a hover highlight (see stylesheet)
-        // so it's clear the row can be clicked.
-        const item = new PopupMenu.PopupBaseMenuItem({can_focus: true});
+        const item = new PopupMenu.PopupBaseMenuItem({activate: false, can_focus: false});
+        item.remove_style_class_name('popup-inactive-menu-item');
         item.add_style_class_name(priorityStyleClass(task.priority));
         item.add_style_class_name('todoist-task-row');
         item.connect('activate', () => this._openTask(task));
@@ -1212,8 +1520,8 @@ class TodoistIndicator extends PanelMenu.Button {
         });
         titleLabel.clutter_text.set_line_wrap(true);
         titleLabel.clutter_text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
+        titleLabel.clutter_text.set_ellipsize(Pango.EllipsizeMode.NONE);
         titleLabel.set_width(TITLE_WRAP_WIDTH);
-        clampToLines(titleLabel, TITLE_WRAP_WIDTH, TITLE_MAX_LINES);
         textBox.add_child(titleLabel);
 
         const metaParts = [];
@@ -1236,26 +1544,62 @@ class TodoistIndicator extends PanelMenu.Button {
             textBox.add_child(metaLabel);
         }
 
-        row.add_child(textBox);
-        row.add_child(this._buildCompleteButton(task, item));
-
+        const actions = new St.BoxLayout({y_align: Clutter.ActorAlign.START});
+        const openButton = new St.Button({
+            style_class: 'todoist-open-task',
+            can_focus: true,
+            x_expand: true,
+            child: textBox,
+            label_actor: titleLabel,
+        });
+        openButton.connect('clicked', () => item.activate(Clutter.get_current_event()));
+        row.add_child(openButton);
+        row.add_child(actions);
         item.add_child(row);
-        return item;
+
+        const preview = clampToLines(titleLabel, TITLE_WRAP_WIDTH, TITLE_MAX_LINES);
+        if (preview !== task.content) {
+            titleLabel.text = preview;
+            const arrow = new St.Icon({icon_name: 'pan-down-symbolic', icon_size: 16});
+            const expandButton = new St.Button({
+                style_class: 'todoist-expand-button',
+                accessible_name: 'Expand task title',
+                can_focus: true,
+                track_hover: true,
+                child: arrow,
+            });
+            let expanded = false;
+            expandButton.connect('clicked', () => {
+                expanded = !expanded;
+                titleLabel.text = expanded ? task.content : preview;
+                arrow.icon_name = expanded ? 'pan-up-symbolic' : 'pan-down-symbolic';
+                expandButton.accessible_name = expanded ? 'Collapse task title' : 'Expand task title';
+            });
+            actions.add_child(expandButton);
+        }
+        const completeButton = this._buildCompleteButton(task);
+        actions.add_child(completeButton);
+        if (this._completingTasks.has(task.id)) {
+            completeButton.reactive = false;
+            item.add_style_class_name('todoist-task-completing');
+        }
+        for (const button of [openButton, ...actions.get_children()])
+            button.connect('key-focus-in', () => this._taskSection.showRow(item));
+        return {task, item, completeButton};
     }
 
-    // Small round button on the right of each task. Clicking it marks the
-    // task done via the API; it consumes the click itself so it doesn't also
-    // trigger the row's own "open task" activation.
-    _buildCompleteButton(task, item) {
+    // Small round button on the right of each task that marks it done via the API.
+    _buildCompleteButton(task) {
         const button = new St.Button({
             style_class: 'todoist-complete-button',
+            accessible_name: 'Complete task',
             reactive: true,
             can_focus: true,
             track_hover: true,
             y_align: Clutter.ActorAlign.CENTER,
             x_align: Clutter.ActorAlign.END,
         });
-        button.connect('clicked', () => this._completeTask(task, item, button));
+        button.connect('clicked', () => this._completeTask(task));
         return button;
     }
 
@@ -1271,10 +1615,23 @@ class TodoistIndicator extends PanelMenu.Button {
     // Green flash on the button, then the row slides away to the left and
     // fades out ("slips away"), then the empty space it leaves behind
     // collapses.
-    _animateTaskCompleted(item, button) {
-        button.add_style_class_name('todoist-complete-button-done');
+    _animateTaskCompleted({task, item, completeButton}) {
+        const removeRow = () => {
+            if (this._taskRows.get(task.id)?.item !== item)
+                return;
+            this._taskRows.delete(task.id);
+            item.destroy();
+            this._filterTasks();
+        };
+        if (!item.visible) {
+            removeRow();
+            return;
+        }
+        completeButton.add_style_class_name('todoist-complete-button-done');
 
         this._runAfter(COMPLETE_FLASH_MS, () => {
+            if (this._taskRows.get(task.id)?.item !== item)
+                return;
             item.ease({
                 translation_x: -COMPLETE_SLIDE_DISTANCE,
                 opacity: 0,
@@ -1287,7 +1644,7 @@ class TodoistIndicator extends PanelMenu.Button {
                         height: 0,
                         duration: COMPLETE_COLLAPSE_MS,
                         mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                        onComplete: () => item.destroy(),
+                        onComplete: removeRow,
                     });
                 },
             });
@@ -1310,6 +1667,7 @@ class TodoistIndicator extends PanelMenu.Button {
             duration: COMPLETE_COLLAPSE_MS,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             onComplete: () => {
+                item.set_height(-1);
                 item.ease({
                     translation_x: 0,
                     opacity: 255,
@@ -1321,15 +1679,19 @@ class TodoistIndicator extends PanelMenu.Button {
         });
     }
 
-    _completeTask(task, item, button) {
+    _completeTask(task) {
         const token = this._settings.get_string('api-token');
         if (!token) {
             Main.notify('Todoist for GNOME', 'No token set. Open the extension settings.');
             return;
         }
 
-        button.reactive = false;
-        item.add_style_class_name('todoist-task-completing');
+        const row = this._taskRows.get(task.id);
+        if (!row || this._completingTasks.has(task.id))
+            return;
+        this._completingTasks.add(task.id);
+        row.completeButton.reactive = false;
+        row.item.add_style_class_name('todoist-task-completing');
 
         const message = Soup.Message.new('POST', `${API_URL}/${task.id}/close`);
         message.request_headers.append('Authorization', `Bearer ${token}`);
@@ -1339,43 +1701,58 @@ class TodoistIndicator extends PanelMenu.Button {
             GLib.PRIORITY_DEFAULT,
             null,
             (session, result) => {
+                if (!this._session || token !== this._settings.get_string('api-token'))
+                    return;
+
+                this._completingTasks.delete(task.id);
+                const currentRow = this._taskRows.get(task.id);
+                const fail = error => {
+                    if (currentRow) {
+                        currentRow.completeButton.reactive = true;
+                        currentRow.item.remove_style_class_name('todoist-task-completing');
+                    }
+                    Main.notify('Todoist for GNOME', `Failed to complete the task: ${error}`);
+                };
                 try {
                     session.send_and_read_finish(result);
                 } catch (e) {
-                    button.reactive = true;
-                    item.remove_style_class_name('todoist-task-completing');
-                    Main.notify('Todoist for GNOME', `Failed to complete the task: ${e.message}`);
+                    fail(e.message);
                     return;
                 }
 
                 const status = message.get_status();
                 // The close endpoint returns 204 No Content on success.
                 if (status === Soup.Status.NO_CONTENT || status === Soup.Status.OK) {
-                    this._animateTaskCompleted(item, button);
+                    if (currentRow)
+                        this._animateTaskCompleted(currentRow);
+                    else if (this.menu.isOpen && this._taskRequest)
+                        this._loadTasks();
                 } else {
-                    button.reactive = true;
-                    item.remove_style_class_name('todoist-task-completing');
-                    Main.notify('Todoist for GNOME', `Failed to complete the task (HTTP ${status})`);
+                    fail(`HTTP ${status}`);
                 }
             }
         );
     }
 
     _showError(msg) {
-        this._taskSection.removeAll();
-        this._taskSection.addMenuItem(new PopupMenu.PopupMenuItem(`Error: ${msg}`, {reactive: false}));
+        this._addPlaceholder(`Error: ${msg}`);
     }
 
     destroy() {
         for (const [object, id] of this._signalConnections)
             object.disconnect(id);
         this._signalConnections = [];
+        this._addTaskDialog?.popModal();
+        this._addTaskDialog?.destroy();
+        this._projectRequest?.cancel();
+        this._taskRequest?.cancel();
         this._session?.abort();
         this._session = null;
 
         for (const id of this._pendingSources)
             GLib.Source.remove(id);
         this._pendingSources.clear();
+        this._taskRows.clear();
 
         this._quickAddEntry?.destroy();
         this._quickAddEntry = null;
@@ -1391,32 +1768,27 @@ class TodoistIndicator extends PanelMenu.Button {
     }
 });
 
-// Trims a label's text character-by-character (via binary search) until it
-// fits within TITLE_MAX_LINES lines at TITLE_WRAP_WIDTH width. No recursion
-// and no animation involved — just a single pass over the allocation, which
-// keeps this reliable.
+// Measure a copy of the text layout so finding the preview leaves the label intact.
 function clampToLines(label, maxWidth, maxLines) {
-    const clutterText = label.clutter_text;
     const originalText = label.text;
+    const layout = label.clutter_text.get_layout().copy();
+    layout.set_width(maxWidth * Pango.SCALE);
+    layout.set_wrap(Pango.WrapMode.WORD_CHAR);
+    layout.set_ellipsize(Pango.EllipsizeMode.NONE);
+    if (layout.get_line_count() <= maxLines)
+        return originalText;
 
-    const [, singleLineHeight] = clutterText.get_preferred_height(-1);
-    const maxHeight = singleLineHeight * maxLines;
-
-    const [, fullHeight] = clutterText.get_preferred_height(maxWidth);
-    if (fullHeight <= maxHeight)
-        return; // already fits, nothing to trim
-
+    const characters = Array.from(originalText);
     let low = 1;
-    let high = originalText.length;
-    let best = `${originalText.slice(0, 1)}…`;
+    let high = characters.length;
+    let best = '…';
 
     while (low <= high) {
         const mid = Math.floor((low + high) / 2);
-        const candidate = `${originalText.slice(0, mid).trimEnd()}…`;
-        label.text = candidate;
+        const candidate = `${characters.slice(0, mid).join('').trimEnd()}…`;
+        layout.set_text(candidate, -1);
 
-        const [, height] = clutterText.get_preferred_height(maxWidth);
-        if (height <= maxHeight) {
+        if (layout.get_line_count() <= maxLines) {
             best = candidate;
             low = mid + 1;
         } else {
@@ -1424,7 +1796,7 @@ function clampToLines(label, maxWidth, maxLines) {
         }
     }
 
-    label.text = best;
+    return best;
 }
 
 // API priority scale: 4 = P1 (most urgent) ... 1 = P4 (default, no priority).

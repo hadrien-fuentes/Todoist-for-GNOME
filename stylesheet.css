@@ -2,18 +2,54 @@
     min-width: 340px;
 }
 
-/* Header row with the logo and "Todoist" label, top-left of the menu. */
+.todoist-task-list {
+    max-height: 360px;
+}
+
 .todoist-header {
     padding: 8px 12px 6px 12px;
 }
 
-.-icon {
-    margin-right: 12px;
+.todoist-project-picker,
+.todoist-project-row {
+    spacing: 4px;
 }
 
-.todoist-header-label {
-    font-weight: bold;
-    font-size: 1.05em;
+.todoist-project-button {
+    padding: 4px 8px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.08);
+    font-size: 0.9em;
+}
+
+.todoist-project-button:hover,
+.todoist-project-button:focus {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+.todoist-project-button:checked {
+    background-color: #245c9e;
+    color: white;
+}
+
+.todoist-project-button:checked:hover,
+.todoist-project-button:checked:focus {
+    background-color: #2d70bd;
+}
+
+.todoist-project-chip {
+    max-width: 128px;
+}
+
+.todoist-project-overflow {
+    max-height: 120px;
+    border-radius: 6px;
+    background-color: rgba(0, 0, 0, 0.1);
+}
+
+.todoist-project-overflow-button {
+    background-color: transparent;
+    text-align: left;
 }
 
 /* Full-strength title text — the row is a clickable menu item now, so it no
@@ -34,7 +70,7 @@
 /* Hover cue so it's clear a task row can be clicked: a subtle left accent
    bar, on top of whatever priority background color the row already has. */
 .todoist-task-row:hover,
-.todoist-task-row:focus {
+.todoist-open-task:focus {
     box-shadow: inset 3px 0 0 0 rgba(255, 255, 255, 0.55);
 }
 
@@ -53,6 +89,16 @@
 
 .todoist-priority-p4 {
     background-color: transparent;
+}
+
+.todoist-expand-button {
+    padding: 2px;
+    border-radius: 4px;
+}
+
+.todoist-expand-button:hover,
+.todoist-expand-button:focus {
+    background-color: rgba(255, 255, 255, 0.18);
 }
 
 /* Round "complete task" button shown to the right of each task row. */
@@ -98,6 +144,10 @@
    right before the "Open Todoist" / "Open Settings" items. */
 .todoist-quickadd-row {
     padding: 4px 12px 10px 12px;
+}
+
+.todoist-quickadd-content {
+    spacing: 6px;
 }
 
 .todoist-quickadd-entry {
